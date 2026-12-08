@@ -1,9 +1,14 @@
 import type { Metadata } from 'next'
+import { Cairo, Inter } from 'next/font/google'
 import './globals.css'
 import { AppShell } from '@/components/AppShell'
+import { LanguageProvider } from '@/components/LanguageProvider'
 
-export const metadata: Metadata = { title: 'Hawas Cafe POS', description: 'Hawas Cafe point of sale and operations management' }
+const cairo=Cairo({subsets:['arabic','latin'],variable:'--font-cairo',display:'swap'})
+const inter=Inter({subsets:['latin'],variable:'--font-inter',display:'swap'})
+
+export const metadata: Metadata = { title: 'هوس كافيه | Hawas Cafe', description: 'هوس كافيه | Hawas Cafe — Specialty coffee, point of sale, and cafe operations.' }
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
-  return <html lang="en"><body><AppShell>{children}</AppShell></body></html>
+  return <html lang="ar" dir="rtl" className={`${cairo.variable} ${inter.variable}`}><body><LanguageProvider><AppShell>{children}</AppShell></LanguageProvider></body></html>
 }

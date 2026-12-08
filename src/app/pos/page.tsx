@@ -2,29 +2,16 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Plus, Minus, Printer, Trash2, X, BellRing, Coffee } from 'lucide-react'
-import { hasSupabaseConfig, supabase } from '@/lib/supabase'
+import { createSale, getCurrentShift, getProducts, getSession, initializeStorage, subscribeStorage } from '@/lib/storage'
 import type { CartLine, Product } from '@/lib/types'
+import { useLanguage } from '@/lib/i18n'
 
-const categories = ['All Items', 'Hot Coffee', 'Iced & Cold', 'Desserts & Waffles']
-const jod = (amount: number) => `${amount.toFixed(2)} JOD`
-
-async function syncOfflineSales() {
-  const db = supabase()
-  if (!db || !navigator.onLine) return
-  const pending = JSON.parse(localStorage.getItem('hawas-offline-sales') || '[]') as any[]
-  if (!pending.length) return
-  const { data: { user } } = await db.auth.getUser()
-  if (!user) return
-  const { data: shift } = await db.from('shifts').select('id').eq('cashier_id', user.id).is('closed_at', null).maybeSingle()
-  const remaining = []
-  for (const sale of pending) {
-    const { error } = await db.rpc('create_sale', { p_shift_id: sale.shiftId || shift?.id || null, p_payment_method: sale.paymentMethod, p_items: sale.items, p_idempotency_key: sale.idempotencyKey })
-    if (error) remaining.push(sale)
-  }
-  localStorage.setItem('hawas-offline-sales', JSON.stringify(remaining))
-}
+const categories = ['All Items', 'Hot Coffee', 'Iced Drinks', 'Desserts & Waffles'] as const
+const jod = (amount: number) => `${amount.toFixed(3)} JOD`
+const unitPrice = (product: Product) => product.promo_active && Number(product.promo_price_jod) > 0 && Number(product.promo_price_jod) < Number(product.price_jod) ? Number(product.promo_price_jod) : Number(product.price_jod)
 
 export default function POSPage() {
+  const { language, t, menuName } = useLanguage()
   const [products, setProducts] = useState<Product[]>([])
   const [category, setCategory] = useState('All Items')
   const [cart, setCart] = useState<CartLine[]>([])
@@ -35,40 +22,28 @@ export default function POSPage() {
   const [toast, setToast] = useState('')
   const [busy, setBusy] = useState(false)
   const [activeShift, setActiveShift] = useState(false)
-  const subtotal = useMemo(() => cart.reduce((sum, line) => sum + line.product.price_jod * line.quantity, 0), [cart])
-  const tax = Math.round(subtotal * 0.16 * 100) / 100
+  const session = getSession()
+  const activeShiftName = language==='ar' ? session?.name : session?.name_en
+  const subtotal = useMemo(() => cart.reduce((sum, line) => sum + unitPrice(line.product) * line.quantity, 0), [cart])
+  const tax = Math.round(subtotal * 0.16 * 1000) / 1000
   const total = subtotal + tax
   const notify = useCallback((message: string) => { setToast(message); window.setTimeout(() => setToast(''), 3500) }, [])
-  const visible = useMemo(() => products.filter(product => (category === 'All Items' || product.category === category) && product.name.toLowerCase().includes(search.toLowerCase())), [products, category, search])
+  const visible = useMemo(() => products.filter(product => (category === 'All Items' || product.category === category || (category === 'Iced Drinks' && product.category === 'Iced & Cold')) && `${product.name} ${product.name_ar || ''}`.toLowerCase().includes(search.toLowerCase())), [products, category, search])
 
   useEffect(() => {
-    const db = supabase()
-    if (!db) return
-    void (async () => {
-      const [{ data, error }, { data: { user } }] = await Promise.all([
-        db.from('products').select('id,name,category,price_jod,icon').eq('active', true).order('name'),
-        db.auth.getUser(),
-      ])
-      if (!error && data) setProducts(data as Product[])
-      if (user) {
-        const { data: shift } = await db.from('shifts').select('id').eq('cashier_id', user.id).is('closed_at', null).maybeSingle()
-        setActiveShift(Boolean(shift))
-      }
-      const { data: recipes } = await db.from('recipe_items').select('product_id,raw_materials(quantity,minimum_quantity)')
-      if (recipes) {
-        const lowIds = new Set((recipes as any[]).filter(row => row.raw_materials && Number(row.raw_materials.quantity) <= Number(row.raw_materials.minimum_quantity)).map(row => row.product_id))
-        setProducts(current => current.map(product => ({ ...product, low_stock: lowIds.has(product.id) })))
-      }
-    })()
+    initializeStorage()
+    const refresh = () => { const fresh=getProducts(); setProducts(fresh); const byId=new Map(fresh.map(product=>[product.id,product])); setCart(current=>current.map(line=>byId.has(line.product.id)?{...line,product:byId.get(line.product.id)!}:line)); setActiveShift(Boolean(getCurrentShift())) }
+    refresh()
+    return subscribeStorage(refresh)
   }, [])
 
   const add = useCallback((product: Product) => {
-    if (Number(product.price_jod) <= 0) { notify('An admin needs to set this menu item’s price before it can be ordered.'); return }
+    if (Number(product.price_jod) <= 0) { notify(t('Price required notice')); return }
     setCart(current => {
       const found = current.find(line => line.product.id === product.id)
       return found ? current.map(line => line.product.id === product.id ? { ...line, quantity: line.quantity + 1 } : line) : [...current, { product, quantity: 1 }]
     })
-  }, [notify])
+  }, [notify, t])
   const change = (id: string, delta: number) => setCart(current => current.map(line => line.product.id === id ? { ...line, quantity: line.quantity + delta } : line).filter(line => line.quantity > 0))
   const remove = (id: string) => setCart(current => current.filter(line => line.product.id !== id))
 
@@ -77,7 +52,7 @@ export default function POSPage() {
       if (event.key === 'F5') { event.preventDefault(); if (cart.length && activeShift) window.dispatchEvent(new Event('hawas-pos-pay')) }
       if (event.key === 'Escape' && cart.length && !confirmClear && !preview) { event.preventDefault(); setConfirmClear(true) }
       if (/^[1-9]$/.test(event.key) && !['INPUT', 'TEXTAREA', 'SELECT'].includes((event.target as HTMLElement).tagName)) {
-        const product = visible[Number(event.key) - 1]
+        const product = visible.find(item => item.shortcut_key === event.key) || visible[Number(event.key) - 1]
         if (product) add(product)
       }
     }
@@ -86,41 +61,18 @@ export default function POSPage() {
   // Shortcuts always use the current register, cart, and shift state.
   }, [cart, visible, activeShift, confirmClear, preview, add])
 
-  useEffect(() => {
-    void syncOfflineSales()
-    window.addEventListener('online', syncOfflineSales)
-    return () => window.removeEventListener('online', syncOfflineSales)
-  }, [])
+
 
   const pay = useCallback(async () => {
     if (!cart.length || busy || !activeShift) return
     setBusy(true)
     const lines = cart.map(line => ({ ...line }))
-    let number = ''
-    const idempotencyKey = crypto.randomUUID()
-    const db = supabase()
-    if (!navigator.onLine || !db) {
-      const queue = JSON.parse(localStorage.getItem('hawas-offline-sales') || '[]')
-      queue.push({ shiftId: null, idempotencyKey, paymentMethod: payment, items: cart.map(line => ({ product_id: line.product.id, quantity: line.quantity })), createdAt: new Date().toISOString() })
-      localStorage.setItem('hawas-offline-sales', JSON.stringify(queue))
-      number = 'OFFLINE'
-      notify('Sale queued on this device and will sync after reconnecting.')
-    } else {
-      const { data: userData } = await db.auth.getUser()
-      if (!userData.user) { notify('Sign in to Supabase before accepting an online payment.'); setBusy(false); return }
-      const { data: shift } = await db.from('shifts').select('id').eq('cashier_id', userData.user.id).is('closed_at', null).maybeSingle()
-      if (!shift) { setActiveShift(false); notify('Open a cashier shift before accepting payment.'); setBusy(false); return }
-      const { data, error } = await db.rpc('create_sale', { p_shift_id: shift.id, p_payment_method: payment, p_items: cart.map(line => ({ product_id: line.product.id, quantity: line.quantity })), p_idempotency_key: idempotencyKey })
-      if (error) { notify(`Payment not recorded: ${error.message}`); setBusy(false); return }
-      const savedOrder = await db.from('orders').select('order_number').eq('id', data).single()
-      number = savedOrder.data ? String(savedOrder.data.order_number) : String(data).slice(0, 8)
-      await syncOfflineSales()
-    }
-    setPreview({ number, lines, subtotal, tax, total, method: payment.toUpperCase() })
+    const sale = createSale(cart, payment)
+    setPreview({ number: String(sale.order_number), lines, subtotal:sale.subtotal_jod, tax:sale.tax_jod, total:sale.total_jod, method:payment.toUpperCase() })
     setCart([])
     setBusy(false)
-    if (number !== 'OFFLINE') notify('Payment complete · Hawas Cafe receipt ready to print.')
-  }, [activeShift, busy, cart, payment, subtotal, tax, total, notify])
+    notify(t('Payment success notice'))
+  }, [activeShift, busy, cart, payment, notify, t])
 
   useEffect(() => {
     const submitPay = () => { void pay() }
@@ -133,17 +85,17 @@ export default function POSPage() {
     if (initial) { setSearch(initial); setCategory('All Items') }
   }, [])
   return <>
-    <div className="page-heading"><div><div className="eyebrow">REGISTER · {activeShift ? 'ACTIVE SHIFT' : 'SHIFT NOT OPEN'}</div><h1>POS Cashier</h1><p>Build an order and send it to the barista.</p></div><div className="heading-actions"><span className={`connection-pill ${activeShift ? '' : 'offline-pill'}`}><i className={activeShift ? 'online-dot' : 'offline-dot'}/>{activeShift ? 'Ready for orders' : 'Open a shift to take orders'}</span></div></div>
+    <div className="page-heading"><div><div className="eyebrow">{t(activeShift ? 'Register · Active shift' : 'Register · Shift not open')}</div><h1>{t('POS Cashier')}</h1><p>{t('Build an order and send it to the barista.')}</p></div><div className="heading-actions"><span className={`connection-pill ${activeShift ? '' : 'offline-pill'}`}><i className={activeShift ? 'online-dot' : 'offline-dot'}/>{t(activeShift ? 'Ready for orders' : 'Open a shift to take orders')}</span></div></div>
     <section className="cashier-layout"><div className="cashier-left">
-      <div className="field menu-search"><input aria-label="Search menu items" placeholder="Search this menu…" value={search} onChange={event => setSearch(event.target.value)}/></div>
-      <div className="category-tabs">{categories.map(item => <button key={item} className={category === item ? 'category-tab active' : 'category-tab'} onClick={() => setCategory(item)}>{item}</button>)}</div>
-      <div className="product-grid">{visible.map((product, index) => <button key={product.id} className="product-card" onClick={() => add(product)} aria-label={`${product.name}, ${Number(product.price_jod) > 0 ? jod(Number(product.price_jod)) : 'price not set'}`}><span className="product-icon">{product.icon || <Coffee size={20}/>}</span><span className="product-name">{product.name}</span><span className="product-meta"><span className={`product-price tabular-nums ${Number(product.price_jod) <= 0 ? 'price-pending' : ''}`}>{Number(product.price_jod) > 0 ? jod(Number(product.price_jod)) : 'Price pending'}</span>{index < 9 && <kbd className="product-key">[{index + 1}]</kbd>}</span>{product.low_stock && <span className="low-badge">Low stock</span>}</button>)}
-        {visible.length === 0 && <div className="empty-state menu-empty">{products.length ? `No menu items match “${search}”.` : hasSupabaseConfig ? 'No menu items found. Add the Hawas Cafe menu seed in Supabase.' : 'Connect Supabase to load the Hawas Cafe menu.'}</div>}
+      <div className="field menu-search"><input aria-label={t('Search this menu…')} placeholder={t('Search this menu…')} value={search} onChange={event => setSearch(event.target.value)}/></div>
+      <div className="category-tabs">{categories.map(item => <button key={item} className={category === item ? 'category-tab active' : 'category-tab'} onClick={() => setCategory(item)}>{t(item)}</button>)}</div>
+      <div className="product-grid">{visible.map((product, index) => { const promo = unitPrice(product) < Number(product.price_jod); const name = language === 'ar' && product.name_ar ? product.name_ar : menuName(product.name); const shortcut = product.shortcut_key || (index < 9 ? String(index + 1) : ''); return <button key={product.id} className={`product-card ${promo ? 'product-card-offer' : ''}`} onClick={() => add(product)} aria-label={`${name}, ${promo ? `${jod(Number(product.price_jod))} ${language === 'ar' ? 'السعر الأصلي' : 'original price'}: ` : ''}${jod(unitPrice(product))}`}><span className="product-icon">{product.icon || <Coffee size={20}/>}</span>{promo && <span className="offer-badge"><bdi dir="ltr">OFFER</bdi><small>{language === 'ar' ? product.promo_label_ar || 'عرض اليوم' : product.promo_label_en || 'Daily Offer'}</small></span>}<span className="product-name">{name}</span><span className="product-meta">{promo && <del className="product-old-price tabular-nums">{jod(Number(product.price_jod))}</del>}<span className={`product-price tabular-nums ${Number(product.price_jod) <= 0 ? 'price-pending' : ''}`}>{Number(unitPrice(product)) > 0 ? jod(unitPrice(product)) : t('Set price pending')}</span>{shortcut && <kbd className="product-key" dir="ltr">[{shortcut}]</kbd>}</span>{product.low_stock && <span className="low-badge">{t('Low stock')}</span>}</button>})}
+        {visible.length === 0 && <div className="empty-state menu-empty">{products.length ? t('No menu items match “{query}”.', { query: search }) : t('Your local catalog is empty. Add products from Admin Dashboard.')}</div>}
       </div>
     </div>
-    <aside className="receipt-paper"><div className="receipt-inner"><div className="receipt-title">ORDER · ACTIVE</div><div className="receipt-brand">Hawas Cafe</div><div className="receipt-muted">Amman · {new Intl.DateTimeFormat('en-JO', { dateStyle: 'medium' }).format(new Date())}</div><div className="receipt-rule"/><div className="receipt-items">{cart.length === 0 ? <div className="receipt-empty">Your receipt is empty.<br/>Choose a menu item to begin.</div> : cart.map(line => <div key={line.product.id} className="receipt-line"><div><div className="receipt-item-name">{line.product.name}</div><div className="receipt-item-price tabular-nums">{jod(line.product.price_jod * line.quantity)}</div></div><div className="receipt-controls"><button aria-label={`Decrease ${line.product.name}`} onClick={() => change(line.product.id, -1)}><Minus size={13}/></button><span className="tabular-nums">{line.quantity}</span><button aria-label={`Increase ${line.product.name}`} onClick={() => change(line.product.id, 1)}><Plus size={13}/></button><button className="trash" aria-label={`Remove ${line.product.name}`} title="Remove" onClick={() => remove(line.product.id)}>Remove</button></div></div>)}</div><div className="receipt-rule"/><div className="receipt-summary"><label className="payment-label" htmlFor="payment-method">Payment method</label><select id="payment-method" className="payment-select" value={payment} onChange={event => setPayment(event.target.value as typeof payment)}><option value="cash">Cash</option><option value="cliq">CliQ</option><option value="card">Card</option></select><div style={{ marginTop: 12 }}><span>Subtotal</span><b className="tabular-nums">{jod(subtotal)}</b></div><div><span>Tax · 16%</span><b className="tabular-nums">{jod(tax)}</b></div><div className="grand"><span>Total</span><b className="tabular-nums">{jod(total)}</b></div></div><div className="receipt-actions"><button className="btn btn-primary" disabled={!cart.length || busy || !activeShift} onClick={() => void pay()}><Printer size={14}/>{busy ? 'Processing…' : 'Pay & Print [F5]'}</button><button className="btn btn-danger" onClick={() => cart.length && setConfirmClear(true)} disabled={!cart.length}><Trash2 size={13}/>Clear Order [Esc]</button></div></div></aside></section>
-    {confirmClear && <div className="modal-backdrop"><section className="confirm-modal" role="alertdialog" aria-modal="true" aria-labelledby="clear-title"><div className="modal-title-row"><div><span className="overline">ORDER CONTROL</span><h2 id="clear-title">Clear this order?</h2></div><button className="icon-button" aria-label="Close confirmation" onClick={() => setConfirmClear(false)}><X size={17}/></button></div><p className="muted">This removes {cart.length} item type{cart.length === 1 ? '' : 's'} from the active receipt.</p><div className="modal-actions"><button className="btn" onClick={() => setConfirmClear(false)}>Keep order</button><button className="btn btn-danger" onClick={() => { setCart([]); setConfirmClear(false); notify('Order cleared.') }}>Clear order</button></div></section></div>}
-    {preview && <div className="modal-backdrop"><section className="confirm-modal receipt-preview" role="dialog" aria-modal="true" aria-labelledby="preview-title"><div className="modal-title-row"><div><span className="overline">{preview.number === 'OFFLINE' ? 'SALE QUEUED' : 'PAYMENT COMPLETE'}</span><h2 id="preview-title">Receipt preview</h2></div><button className="icon-button" aria-label="Close receipt preview" onClick={() => setPreview(null)}><X size={17}/></button></div><div className="preview-paper"><b>HAWAS CAFE</b><span>ORDER #{preview.number}</span><span>{new Date().toLocaleString()}</span><hr/>{preview.lines.map(line => <span key={line.product.id}>{line.quantity} × {line.product.name}<b>{jod(line.product.price_jod * line.quantity)}</b></span>)}<hr/><span>Subtotal<b>{jod(preview.subtotal)}</b></span><span>Tax 16%<b>{jod(preview.tax)}</b></span><strong>Total<b>{jod(preview.total)}</b></strong><span>{preview.number === 'OFFLINE' ? `Payment method ${preview.method} · pending sync` : `Paid by ${preview.method}`}</span></div><div className="modal-actions"><button className="btn" onClick={() => setPreview(null)}>Done</button><button className="btn btn-primary" onClick={() => window.print()}><Printer size={14}/>Print receipt</button></div></section></div>}
-    {toast && <div className="toast" role="status"><BellRing size={15}/>{toast}{preview && <button onClick={() => setPreview(preview)}>Preview receipt</button>}</div>}
+    <aside className="receipt-paper"><div className="receipt-inner"><div className="receipt-title">{t('Order · Active')}</div><div className="receipt-brand">{t('Hawas Cafe')}</div><div className="receipt-muted">{t('Amman')} · {new Intl.DateTimeFormat(language === 'ar' ? 'ar-JO' : 'en-JO', { dateStyle: 'medium' }).format(new Date())}</div><div className="receipt-rule"/><div className="receipt-items">{cart.length === 0 ? <div className="receipt-empty">{t('Your receipt is empty.')}<br/>{t('Choose a menu item to begin.')}</div> : cart.map(line => <div key={line.product.id} className="receipt-line"><div><div className="receipt-item-name">{language === 'ar' && line.product.name_ar ? line.product.name_ar : menuName(line.product.name)}</div><div className="receipt-item-price tabular-nums">{jod(unitPrice(line.product) * line.quantity)}</div></div><div className="receipt-controls"><button aria-label={t('Decrease item', { name: menuName(line.product.name) })} onClick={() => change(line.product.id, -1)}><Minus size={13}/></button><span className="tabular-nums">{line.quantity}</span><button aria-label={t('Increase item', { name: menuName(line.product.name) })} onClick={() => change(line.product.id, 1)}><Plus size={13}/></button><button className="trash" aria-label={t('Remove item', { name: menuName(line.product.name) })} title={t('Remove')} onClick={() => remove(line.product.id)}>{t('Remove')}</button></div></div>)}</div><div className="receipt-rule"/><div className="receipt-summary"><label className="payment-label" htmlFor="payment-method">{t('Payment method')}</label><select id="payment-method" className="payment-select" value={payment} onChange={event => setPayment(event.target.value as typeof payment)}><option value="cash">{t('Cash')}</option><option value="cliq">{t('CliQ')}</option><option value="card">{t('Card')}</option></select><div style={{ marginTop: 12 }}><span>{t('Subtotal')}</span><b className="tabular-nums">{jod(subtotal)}</b></div><div><span>{t('Tax · 16%')}</span><b className="tabular-nums">{jod(tax)}</b></div><div className="grand"><span>{t('Total')}</span><b className="tabular-nums">{jod(total)}</b></div></div><div className="receipt-actions"><button className="btn btn-primary" disabled={!cart.length || busy || !activeShift} onClick={() => void pay()}><Printer size={14}/>{busy ? t('Processing') : <><span>{t('Pay & Print')}</span><bdi dir="ltr">[F5]</bdi></>}</button><button className="btn btn-danger" onClick={() => cart.length && setConfirmClear(true)} disabled={!cart.length}><Trash2 size={13}/><span>{t('Clear order title')}</span><bdi dir="ltr">[Esc]</bdi></button></div></div></aside></section>
+    {confirmClear && <div className="modal-backdrop"><section className="confirm-modal" role="alertdialog" aria-modal="true" aria-labelledby="clear-title"><div className="modal-title-row"><div><span className="overline">{t('Order control')}</span><h2 id="clear-title">{t('Clear this order?')}</h2></div><button className="icon-button" aria-label={t('Close dialog')} onClick={() => setConfirmClear(false)}><X size={17}/></button></div><p className="muted">{t('Clear confirmation count', { count: cart.length })}</p><div className="modal-actions"><button className="btn" onClick={() => setConfirmClear(false)}>{t('Keep order')}</button><button className="btn btn-danger" onClick={() => { setCart([]); setConfirmClear(false); notify(t('Order cleared notice')) }}>{t('Clear order')}</button></div></section></div>}
+    {preview && <div className="modal-backdrop"><section className="confirm-modal receipt-preview" role="dialog" aria-modal="true" aria-labelledby="preview-title"><div className="modal-title-row"><div><span className="overline">{t(preview.number === 'OFFLINE' ? 'Sale queued' : 'Payment complete')}</span><h2 id="preview-title">{t('Receipt preview')}</h2></div><button className="icon-button" aria-label={t('Close dialog')} onClick={() => setPreview(null)}><X size={17}/></button></div><div className="preview-paper"><b>{t('Hawas Cafe')}</b><span>{t('Order number', { number: preview.number })}</span><span>{t('Shift')}: {activeShiftName}</span><span>{new Date().toLocaleString(language === 'ar' ? 'ar-JO' : 'en-JO')}</span><hr/>{preview.lines.map(line => <span key={line.product.id}><span dir="auto">{line.quantity} × {language==='ar'&&line.product.name_ar?line.product.name_ar:menuName(line.product.name)}</span><b className="tabular-nums">{jod(unitPrice(line.product) * line.quantity)}</b></span>)}<hr/><span>{t('Subtotal')}<b className="tabular-nums">{jod(preview.subtotal)}</b></span><span>{t('Tax 16%')}<b className="tabular-nums">{jod(preview.tax)}</b></span><strong>{t('Total')}<b className="tabular-nums">{jod(preview.total)}</b></strong><span>{preview.number === 'OFFLINE' ? t('Payment pending sync', { method: t(preview.method === 'CLIQ' ? 'CliQ' : preview.method === 'CARD' ? 'Card' : 'Cash') }) : t('Paid by {method}', { method: t(preview.method === 'CLIQ' ? 'CliQ' : preview.method === 'CARD' ? 'Card' : 'Cash') })}</span></div><div className="modal-actions"><button className="btn" onClick={() => setPreview(null)}>{t('Done')}</button><button className="btn btn-primary" onClick={() => window.print()}><Printer size={14}/>{t('Print receipt')}</button></div></section></div>}
+    {toast && <div className="toast" role="status"><BellRing size={15}/>{toast}{preview && <button onClick={() => setPreview(preview)}>{t('Receipt preview')}</button>}</div>}
   </>
 }
