@@ -40,6 +40,7 @@ let memory: Store | null = null
 let syncTimer: number | null = null
 let cloudStarted = false
 let cloudChannel: ReturnType<NonNullable<ReturnType<typeof supabase>>['channel']> | null = null
+let cloudPassword=''
 
 function browser() { return typeof window !== 'undefined' }
 function shiftLabel(employeeId: string, language: 'ar'|'en') {
@@ -90,9 +91,10 @@ async function syncProducts() {
   const store=read(); const queue=[...store.pendingProducts]; if(!queue.length)return
   for(const task of queue){
     const product=store.products.find(item=>item.id===task.id)
+    if(!cloudPassword)continue
     const result=task.deleted||!product
-      ? (isUuid(task.id)?await db.from('products').delete().eq('id',task.id):await db.from('products').delete().eq('name',task.name||''))
-      : await db.from('products').upsert(toCloudProduct(product),{onConflict:'id'})
+      ? await db.rpc('delete_public_product',{p_admin_password:cloudPassword,p_id:task.id,p_name:task.name||''})
+      : await db.rpc('save_public_product',{p_admin_password:cloudPassword,p_product:toCloudProduct(product)})
     if(!result.error)store.pendingProducts=store.pendingProducts.filter(item=>item.id!==task.id)
   }
   persist(false)
@@ -106,8 +108,8 @@ async function loadCloudProducts(){
   const store=read();let cloud=(data||[]).map(row=>fromCloudProduct(row as Record<string,unknown>))
   if(!cloud.length){
     const defaults=store.products.map(p=>({...p,id:isUuid(p.id)?p.id:uuid()}))
-    const {error:seedError}=await db.from('products').upsert(defaults.map(toCloudProduct),{onConflict:'name'})
-    if(seedError){console.warn('Supabase catalog bootstrap failed; retaining local cache.',seedError.message);return}
+    if(!cloudPassword)return
+    for(const product of defaults){const {error:seedError}=await db.rpc('save_public_product',{p_admin_password:cloudPassword,p_product:toCloudProduct(product)});if(seedError){console.warn('Supabase catalog bootstrap failed; retaining local cache.',seedError.message);return}}
     const seeded=await db.from('products').select('*').order('name');if(seeded.error)return;cloud=(seeded.data||[]).map(row=>fromCloudProduct(row as Record<string,unknown>))
   }
   const cloudByName=new Map(cloud.map(p=>[p.name,p]));
@@ -136,7 +138,8 @@ async function syncPendingOrders(){
  for(const order of read().orders.filter(item=>!item.cloudSynced)){
    const items=order.order_items.map(item=>{const product=read().products.find(p=>p.name===(item.products?.name||''));return product&&isUuid(product.id)?{product_id:product.id,quantity:item.quantity}:null}).filter(Boolean)
    if(!items.length||items.length!==order.order_items.length)continue
-   const {data,error}=await db.rpc('sync_public_sale',{p_id:order.id,p_cashier_name:order.cashier_name,p_payment_method:order.payment_method,p_items:items})
+   const actor=getSession();if(!actor||!cloudPassword)continue
+   const {data,error}=await db.rpc('sync_public_sale',{p_id:order.id,p_cashier_name:order.cashier_name,p_employee_id:actor.employeeId,p_password:cloudPassword,p_payment_method:order.payment_method,p_items:items})
    if(error){console.warn('Supabase order sync deferred; keeping order in local outbox.',error.message);continue}
    const result=Array.isArray(data)?data[0]:data;const found=read().orders.find(item=>item.id===order.id);if(found){found.order_number=Number(result?.order_number||found.order_number);found.cloudSynced=true;persist()}
  }
@@ -144,6 +147,7 @@ async function syncPendingOrders(){
 async function refreshCloud(){await Promise.all([loadCloudProducts(),loadCloudOrders()]);await syncPendingOrders()}
 export function initializeStorage() {
   read();if(!hasSupabaseConfig||!browser())return
+  cloudPassword ||= sessionStorage.getItem('hawas-cafe-cloud-password')||''
   if(!cloudStarted){cloudStarted=true;void refreshCloud();const db=supabase();if(db){cloudChannel=db.channel('hawas-cafe-live-sync').on('postgres_changes',{event:'*',schema:'public',table:'products'},()=>{void loadCloudProducts()}).on('postgres_changes',{event:'*',schema:'public',table:'orders'},()=>{void loadCloudOrders()}).on('postgres_changes',{event:'*',schema:'public',table:'order_items'},()=>{void loadCloudOrders()}).subscribe(status=>{if(status==='SUBSCRIBED')void refreshCloud()})}window.addEventListener('online',requestSync)}
   requestSync()
 }
@@ -174,15 +178,16 @@ export function signInEmployee(employeeId: string, password: string, openingCash
   if (!employee || employee.role!=='cashier' || !Number.isFinite(Number(openingCash)) || Number(openingCash)<0) return null
   const session: CafeSession = { employeeId:employee.employeeId, name:employee.name, name_en:employee.name_en, role:employee.role, openedAt:new Date().toISOString(), openingCash:Number(openingCash)||0 }
   localStorage.setItem(SESSION_KEY,JSON.stringify(session))
+  cloudPassword=password; if(browser())sessionStorage.setItem('hawas-cafe-cloud-password',password)
   startShift(session, session.openingCash)
   return session
 }
 export function signInAdmin(employeeId:string,password:string):CafeSession|null {
   const db=read(); if(employeeId.trim()!=='999'||password!==db.ownerPin)return null
   const session:CafeSession={employeeId:'999',name:'المدير',name_en:'Owner',role:'admin',openedAt:new Date().toISOString(),openingCash:0}
-  localStorage.setItem(SESSION_KEY,JSON.stringify(session));return session
+  localStorage.setItem(SESSION_KEY,JSON.stringify(session));cloudPassword=password;if(browser())sessionStorage.setItem('hawas-cafe-cloud-password',password);return session
 }
-export function signOut() { if (browser()) localStorage.removeItem(SESSION_KEY); window.dispatchEvent(new CustomEvent(CHANGE_EVENT)) }
+export function signOut() { if (browser()) {localStorage.removeItem(SESSION_KEY);sessionStorage.removeItem('hawas-cafe-cloud-password')}cloudPassword=''; window.dispatchEvent(new CustomEvent(CHANGE_EVENT)) }
 export function getProducts(includeInactive = false) { return read().products.filter(p => includeInactive || p.active !== false) }
 export function saveProduct(input: Partial<Product> & Pick<Product,'name'|'category'|'price_jod'>) {
   const db=read(); const product: Product = { id:input.id||uuid(), name:input.name, name_ar:input.name_ar||null, category:input.category, price_jod:Number(input.price_jod), icon:input.icon||'☕', active:input.active!==false, promo_active:Boolean(input.promo_active), promo_price_jod:input.promo_price_jod??null, promo_label_en:input.promo_label_en||'Daily Offer', promo_label_ar:input.promo_label_ar||'عرض اليوم', shortcut_key:input.shortcut_key||null }
@@ -203,12 +208,12 @@ export function verifyOwnerPin(pin:string) { return read().ownerPin===pin && get
 export function getShiftCredentials() { return read().employees.filter(employee=>employee.employeeId==='100'||employee.employeeId==='200').map(({employeeId,password,name,name_en})=>({employeeId,password,name,name_en})) }
 export function getOwnerSecurity() { const store=read(); return {pin:store.ownerPin,hasPassphrase:Boolean(store.ownerPassphrase)} }
 export function saveShiftCredentials(morningPassword:string,eveningPassword:string,ownerPin:string,passphrase='') {
-  const store=read(); const morning=store.employees.find(employee=>employee.employeeId==='100');const evening=store.employees.find(employee=>employee.employeeId==='200')
+  const store=read();const previousOwnerPin=store.ownerPin; const morning=store.employees.find(employee=>employee.employeeId==='100');const evening=store.employees.find(employee=>employee.employeeId==='200')
   if(!morning||!evening) return false
   morning.password=morningPassword;evening.password=eveningPassword;store.ownerPin=ownerPin;if(passphrase)store.ownerPassphrase=passphrase
   persist()
   const db=supabase()
-  if(db){const settings=[{key:'morning_shift_password',value:morningPassword},{key:'evening_shift_password',value:eveningPassword},{key:'owner_security_pin',value:ownerPin}];if(passphrase)settings.push({key:'owner_master_passphrase',value:passphrase});void db.from('cafe_settings').upsert(settings,{onConflict:'key'})}
+  if(db){void db.rpc('set_public_cafe_passwords',{p_current_admin_password:cloudPassword||previousOwnerPin,p_morning_password:morningPassword,p_evening_password:eveningPassword,p_new_admin_password:ownerPin}).then(({error})=>{if(error)console.warn('Supabase password sync failed.',error.message);else{cloudPassword=ownerPin;if(browser())sessionStorage.setItem('hawas-cafe-cloud-password',ownerPin)}})}
   return true
 }
 export function saveOwnerSecurity(pin:string,passphrase='') { return saveShiftCredentials(getShiftCredentials().find(account=>account.employeeId==='100')?.password||'2026',getShiftCredentials().find(account=>account.employeeId==='200')?.password||'2027',pin,passphrase) }
@@ -227,7 +232,7 @@ export function createSale(lines:Array<{product:Product;quantity:number}>,paymen
   const sale:Sale={id:uuid(),shift_id:getCurrentShift()?.id,order_number:orderNumber,status:'preparing',created_at:now,cashier_name:getSession()?.name||'',payment_method:paymentMethod,subtotal_jod:subtotal,tax_jod:tax,total_jod:subtotal+tax,order_items:lines.map((line,i)=>({id:`${orderNumber}-${i}`,quantity:line.quantity,unit_price_jod:Number(line.product.promo_active&&Number(line.product.promo_price_jod)>0&&Number(line.product.promo_price_jod)<Number(line.product.price_jod)?line.product.promo_price_jod:line.product.price_jod),products:{name:line.product.name,name_ar:line.product.name_ar||null}}))}
   store.orders.unshift(sale); persist(); requestSync(); return sale
 }
-export function updateOrderStatus(id:string,status:CafeOrder['status']) { const order=read().orders.find(o=>o.id===id); if(order){order.status=status;persist();const db=supabase();if(db&&order.cloudSynced)void db.rpc('advance_public_order_status',{p_id:id,p_status:status}).then(({error})=>{if(error)console.warn('Supabase order status update failed.',error.message)})} }
+export function updateOrderStatus(id:string,status:CafeOrder['status']) { const order=read().orders.find(o=>o.id===id); if(order){order.status=status;persist();const db=supabase();const actor=getSession();if(db&&order.cloudSynced&&actor&&cloudPassword)void db.rpc('advance_public_order_status',{p_id:id,p_status:status,p_employee_id:actor.employeeId,p_password:cloudPassword}).then(({error})=>{if(error)console.warn('Supabase order status update failed.',error.message)})} }
 export function closeCurrentShift(countedCash:number) { const shift=getCurrentShift(); if(!shift)return null; shift.closed_at=new Date().toISOString(); shift.counted_cash_jod=countedCash; persist(); return shift }
 export function recordMovement(materialId:string,quantity:number,kind:Movement['kind'],note:string) {
   const store=read(); const material=store.materials.find(m=>m.id===materialId); if(!material||quantity<=0)return null
